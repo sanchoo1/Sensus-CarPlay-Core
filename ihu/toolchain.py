@@ -15,12 +15,27 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLOAT_T = {"float", "GLfloat", "GLclampf", "EGLfloat"}
 
 
-def zig(tool):
+def _have_zig():
     try:
         import ziglang  # noqa: F401
+        return True
     except ImportError:
-        sys.exit("zig is missing: pip install ziglang")
-    return [sys.executable, "-m", "ziglang", tool]
+        return False
+
+
+def zig(tool):
+    if _have_zig():
+        return [sys.executable, "-m", "ziglang", tool]
+    native = {
+        "cc": ["clang"],
+        "c++": ["clang++"],
+        "dlltool": ["llvm-dlltool"],
+        "lld-link": ["lld-link"],
+        "ar": ["llvm-ar"],
+    }
+    if tool in native:
+        return native[tool]
+    sys.exit("zig is missing (pip install ziglang) and no native fallback for: " + tool)
 
 
 def run_rsp(tool, args, cwd):
@@ -77,7 +92,8 @@ class Ihu:
         os.makedirs(self.lib, exist_ok=True)
         # An IHU 3.0 has a Cortex-A9, a 3.2 a Cortex-A15. The A9 has no sdiv and udiv and no VFPv4: a program with one of those
         # ends there with "invalid instruction". The A15 runs everything made for the A9.
-        target = ["-target", "thumb-windows-msvc", "-mcpu=cortex_a9", "-nostdlib"]
+        cpu = "cortex_a9" if _have_zig() else "cortex-a9"
+        target = ["-target", "thumb-windows-msvc", "-mcpu=" + cpu, "-nostdlib"]
         self.cc = zig("cc") + target
         self.cxx = zig("c++") + target
         # zig's driver does not know -mno-movt, so it goes to clang directly
