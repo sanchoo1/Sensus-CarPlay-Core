@@ -92,7 +92,7 @@ int menu_call(const u32 *words, int n, int (*before)(void), const char *what)
     SetEvent(calls_event);
     if (state == DONE) LOG("[car] %s (%u), done after %u ms", what, words[1], GetTickCount() - t);
     else LOGE("[car] %s (%u), but no answer: %u", what, words[1], state);
-    return state == DONE ? SAY_DONE : SAY_FAILED;
+    return state == DONE ? SAY_DONE : state == FREE ? SAY_NOT : SAY_FAILED;
   }
   LOGE("[car] its queue does not get free: %u", calls->state);
   return SAY_FAILED;

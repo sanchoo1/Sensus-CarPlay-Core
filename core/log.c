@@ -112,13 +112,33 @@ static void to_stick(const wchar_t *stick, const wchar_t *from, int whole)
   CloseHandle(a);
 }
 
+static int stick_has_vbf(const wchar_t *stick)
+{
+  static WIN32_FIND_DATAW f;
+  wchar_t pat[120];
+  wsprintfW(pat, L"\\%s\\*.vbf", stick);
+  HANDLE h = FindFirstFileW(pat, &f);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  FindClose(h);
+  return 1;
+}
+
 static void logs_to_stick(const wchar_t *stick)
 {
-  static wchar_t last[64];                             /* the stick that has the older ones already */
+  static wchar_t last[64], skipped[64];                /* the stick that has the older ones already, or was skipped */
   wchar_t path[340];
   int same = 1;
   wsprintfW(path, L"\\%s\\%s", stick, core->stick_logs);
   if (GetFileAttributesW(path) == 0xFFFFFFFFu) return;
+  if (stick_has_vbf(stick)) {                          /* avoid FAT32 write colliding with Sensus OTAManager VBF scan -> IHU reboot */
+    int seen = 1;
+    for (int i = 0; i < 63 && (seen = skipped[i] == stick[i]) && stick[i]; i++) ;
+    if (!seen) {
+      for (int i = 0; i < 63 && (skipped[i] = stick[i]); i++) ;
+      LOG("[log] USB stick %S has a .vbf installer: skipping log write to avoid OTAManager conflict", stick);
+    }
+    return;
+  }
   for (int i = 0; i < 63 && (same = last[i] == stick[i]) && stick[i]; i++) ;
   if (!same) {
     for (int i = 0; i < 63 && (last[i] = stick[i]); i++) ;
@@ -132,6 +152,7 @@ static DWORD stick_thread(void *unused)
   static WIN32_FIND_DATAW r;
   (void)unused;
   touch_stack(4);
+  Sleep(15000);                                        /* extra 15s + 10s = 25s boot settle before touching USB storage */
   for (;;) {
     Sleep(10000);
     HANDLE h = FindFirstFileW(L"\\UH*", &r);
