@@ -55,6 +55,11 @@ extern volatile int carplay_plane;
 void carplay_start(void);
 void carplay_under(void);                              /* once: your page is made for a picture that lies under it, see carplay_plane. Without it an IHU 3.0 is LINK_OTHER, and nothing is changed there */
 void carplay_resize(void);                             /* the large size from the next connection on. carplay_start does it too, unless the last start ended badly */
+enum { SCALE_COUNT = 5 };
+extern volatile int carplay_scale_idx;                 /* 0: 100% (134x153 mm), 1: 87%, 2: 80%, 3: 74%, 4: 67%. Remembered; takes effect on replug */
+void carplay_scale(int idx);
+extern volatile int carplay_fps;                       /* 30 or 60 fps requested from iPhone. Remembered; takes effect on replug */
+void carplay_set_fps(int fps);
 /* 1: an iPhone that was connected before your app was opened, and so has the unit's own size, is made to connect once more without being unplugged. It takes about
  * 10 seconds; not during a call. Off until you ask for it. Only for an IHU 3.0: nothing happens on another. It has the car's CarPlay program end and begin the
  * iPhone's session. If that goes wrong, carplay_live is LIVE_NOT_BACK. */
@@ -73,6 +78,7 @@ enum { PLACE_NONE, PLACE_TILE, PLACE_FULL };           /* not on the screen, ope
 int carplay_place(int place, int x, int y, int w, int h);
 int screen_start(void);                                /* 0: OpenGL ES cannot be had */
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
+int screen_draw_direct(void);                          /* direct EGL draw+swap during high-frequency WinCE touch drags (bypasses starved Qt event loop) */
 void screen_swapped(void);                             /* from QQuickWindow::frameSwapped: what was drawn is on the screen. For the times in the log, and to find the faster way */
 void screen_hole(int x, int y, int r);                 /* a round place left out of the picture, for a button of yours; r 0: none */
 extern void (*volatile video_came)(void);              /* called for each decoded picture, on the decoder's thread: only pass a signal on */

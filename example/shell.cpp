@@ -83,6 +83,11 @@ static void describe(QIVIBuiltInSystemUI *ui, bool collapsed)
 
 static bool same(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
 
+/* Direct EGL drag draw: verify same thread via QThread::currentThread() from Qt5Core.dll (zero new static imports). */
+typedef void *(*cur_thread_fn)(void);
+static cur_thread_fn qt_cur_thread;
+static void *volatile render_thread;
+
 /* Without anti-aliasing the unit has much less to draw. All apps so far have it on, so it may be that no window comes up without. Hence the
  * mark data\\plain-try, made when the window is first shown and gone with the first frame: a start that finds it has anti-aliasing on again,
  * and leaves the mark for all that follow. */
@@ -119,6 +124,61 @@ public:
     return id;
   }
 
+  /* On WinCE Qt 5.1, QEventDispatcherWin32::processEvents() loops draining ~100 Hz WM_TOUCH until TouchEnd
+   * and NEVER reaches QSG render (nor does ExcludeUserInputEvents filter WM_TOUCH). Bypass the Qt event loop
+   * completely during fullscreen drags by drawing & swapping straight via screen_draw_direct() on the GUI thread. */
+  bool eventFilter(QObject *watched, QEvent *e) override
+  {
+    if (watched == view->object() && last.layoutState == 4 && shown && allowed && !changing) {
+      int t = (int)e->type();
+      if (t == 2 /* MouseButtonPress */ || t == 194 /* TouchBegin */) {
+        if (!in_drag) {
+          in_drag = true;
+          drag_at = GetTickCount();
+          drag_dec = video_pictures;
+          drag_drw = screen_drawn;
+          drag_mm = drag_tu = drag_pump = drag_pump_ok = 0;
+        }
+      } else if (t == 5 /* MouseMove */ || t == 195 /* TouchUpdate */) {
+        if (!in_drag) {
+          in_drag = true;
+          drag_at = GetTickCount();
+          drag_dec = video_pictures;
+          drag_drw = screen_drawn;
+          drag_mm = drag_tu = drag_pump = drag_pump_ok = 0;
+        }
+        if (t == 5) drag_mm++; else drag_tu++;
+        if (!pumping && frames > 0 && (dirty || seen != video_pictures)) {
+          unsigned now = GetTickCount();
+          if (now - drag_last_pump >= 14) {
+            if (render_thread && qt_cur_thread && qt_cur_thread() == render_thread) {
+              pumping = true;
+              drag_last_pump = now;
+              drag_pump++;
+              if (screen_draw_direct()) {
+                seen = video_pictures;
+                dirty = false;
+                drag_pump_ok++;
+              }
+              pumping = false;
+            }
+          }
+        }
+        return true;
+      } else if (t == 3 /* MouseButtonRelease */ || t == 196 /* TouchEnd */ || t == 209 /* TouchCancel */) {
+        if (in_drag) {
+          in_drag = false;
+          unsigned dur = GetTickCount() - drag_at;
+          if (drag_mm || drag_tu || dur >= 200) {
+            int same_t = (render_thread && qt_cur_thread && qt_cur_thread() == render_thread) ? 1 : 0;
+            LOGD("[drag] %u ms: mm=%u tu=%u pump=%u ok=%u dec=%u draw=%u sameT=%d", dur, drag_mm, drag_tu, drag_pump, drag_pump_ok, video_pictures - drag_dec, screen_drawn - drag_drw, same_t);
+          }
+        }
+      }
+    }
+    return QObject::eventFilter(watched, e);
+  }
+
   QObject *root() { return reinterpret_cast<QObject *>(view->rootObject()); }
   void set(const char *name, int v) { if (root()) root()->setProperty(name, QVariant(v)); }
   /* The HMI is about to change this app's place, or the user has begun to swipe to another pane: say "go
@@ -147,13 +207,17 @@ public:
   void onPicture()
   {
     __atomic_store_n(&coming, 0, __ATOMIC_SEQ_CST);
-    if (shown && allowed && seen != video_pictures) { seen = video_pictures; view->quickWindow()->update(); }
+    if (shown && allowed && seen != video_pictures) {
+      seen = video_pictures;
+      dirty = true;
+      view->quickWindow()->update();
+    }
   }
 
   /* On the decoder's thread. One signal at a time is on its way: where the window is slower than the phone, it draws the newest picture. */
   void came() { if (!__atomic_exchange_n(&coming, 1, __ATOMIC_SEQ_CST)) QMetaObject::activate(this, &shell_meta, 0, 0); }
 
-  void onFrame() { screen_swapped(); if (!frames++) { LOG("[view] first frame drawn"); if (plain) DeleteFileW(plain_mark); } }
+  void onFrame() { dirty = false; screen_swapped(); if (!frames++) { LOG("[view] first frame drawn"); if (plain) DeleteFileW(plain_mark); } }
 
   void onFull()
   {
@@ -174,6 +238,8 @@ public:
     else if (what == 5) dim_way(v);
     else if (what == 6) carplay_fingers(v);
     else if (what >= 7 && what < 7 + MAP_LOOKS) dim_look(what - 7, v);
+    else if (what == 12) carplay_scale(v);
+    else if (what == 13) carplay_set_fps(v);
   }
 
   /* the QML is there: show the window if the unit already gave the app its place */
@@ -254,8 +320,9 @@ private:
    * pictures do not wait for this: see onPicture */
   void onBeat()
   {
-    if (shown != ((carplay_plane ? last.layoutState == 4 : open()) && carplay_live == LIVE_YES ? carplay_w * 4096 + carplay_h : 0)) show();
-    if (!video_came) onPicture();                      /* only where its signal could not be connected */
+    /* Option A: video is drawn only in full view (layoutState == 4); Home tile renders a monochrome card */
+    if (shown != (last.layoutState == 4 && carplay_live == LIVE_YES ? carplay_w * 4096 + carplay_h : 0)) show();
+    if (shown && allowed && seen != video_pictures) onPicture();
     if (under != carplay_plane) { under = carplay_plane; set("under", under); }
     if (beats++ % 20) return;
     if (carplay_link == LINK_OTHER) set("sum", (int)carplay_sum);
@@ -264,6 +331,8 @@ private:
     static const char *const LOOK[MAP_LOOKS] = { "mapShow", "mapCard", "mapArrival", "mapZoom", "mapSize" };      /* a page without them has none of it to choose */
     for (int i = 0; i < MAP_LOOKS; i++) if (looks[i] != dim_looks[i]) { looks[i] = dim_looks[i]; set(LOOK[i], looks[i]); }
     if (pinch != pinch_state) { pinch = pinch_state; set("pinch", pinch); }
+    if (scale != carplay_scale_idx) { scale = carplay_scale_idx; set("scale", scale); }
+    if (fps != carplay_fps) { fps = carplay_fps; set("fps", fps); }
   }
 
   void watch()
@@ -298,6 +367,10 @@ private:
   int under = 0;                                       /* carplay_plane, as the page has it */
   int looks[MAP_LOOKS] = { 0 };                        /* dim_looks, as the page has it: nothing chosen, until it is told otherwise */
   int pinch = 99;                                      /* pinch_state, as the page has it. 99: it has not been told yet */
+  int scale = 99;                                      /* carplay_scale_idx, as the page has it */
+  int fps = 0;                                         /* carplay_fps, as the page has it */
+  bool dirty = false, in_drag = false, pumping = false;
+  unsigned drag_at = 0, drag_last_pump = 0, drag_dec = 0, drag_drw = 0, drag_mm = 0, drag_tu = 0, drag_pump = 0, drag_pump_ok = 0;
   SystemUI_LayoutInfo last;
 };
 
@@ -310,7 +383,7 @@ static void shell_static_metacall(QObject *o, QMetaObject::Call c, int id, void 
   else if (id == 3) s->onFrame();
   else if (id == 4) s->onFull();
   else if (id == 5) s->onCommand(a);
-  else if (id == 6) screen_draw();                     /* on Qt's drawing thread: touches nothing of the object */
+  else if (id == 6) { if (qt_cur_thread && !render_thread) render_thread = qt_cur_thread(); screen_draw(); }      /* on Qt's drawing thread */
   else if (id == 7) s->onPicture();
   else if (id == 0) QMetaObject::activate(o, &shell_meta, 0, 0);
 }
@@ -358,6 +431,10 @@ ViewShell *shell_start(QQuickView *view)
   shell_meta.d.superdata = qobject_meta_import;
   ViewShell *shell = new (ihu_alloc(sizeof(ViewShell) + 64)) ViewShell(view, sysui);
   the_shell = shell;
+  HANDLE qtcore = LoadLibraryW(L"Qt5Core.dll");
+  if (qtcore) qt_cur_thread = (cur_thread_fn)GetProcAddressW(qtcore, L"?currentThread@QThread@@SAPAV1@XZ");
+  LOG("[view] direct drag draw: curThread=%d", qt_cur_thread != 0);
+  view->object()->installEventFilter(shell);
   if (link_signal(shell, "2came()", shell, "1onPicture()", "a new picture", Qt::QueuedConnection)) video_came = picture_came;      /* queued: from the decoder's thread to the window's */
   link_signal(view->object(), "2frameSwapped()", shell, "1onFrame()", "frameSwapped");
   if (screen_start()) link_signal(view->object(), "2afterRendering()", shell, "1onDraw()", "afterRendering", Qt::DirectConnection);

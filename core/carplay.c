@@ -285,6 +285,11 @@ static __attribute__((noinline)) int ask(void)
   if (took == TAKE_AGAIN) { shot.tries--; shot.changed = GetTickCount(); looked = shot.changed - 1000; return AGAIN; }      /* that was no try: the menu's new word is looked at first */
   adapter_asked(has);
   if (!took) {
+    if (shot.tries < TRIES) {
+      LOG("[car] try %u failed, retrying after brief pause", shot.tries);
+      shot.changed = GetTickCount(); looked = shot.changed - 1000;
+      return AGAIN;
+    }
     LOGE("[car] given up after %u tries", shot.tries);
     return shot.tries > TRIES ? give_up(LIVE_NO_PICTURE, "no picture came") : give_up(LIVE_NO_ANSWER, "DiPO.exe does not answer");
   }
@@ -373,7 +378,7 @@ STEP void watch(const picture_way *way, const rejoin_way *again, u32 now, int co
   const char *why = what_is_wrong(way, now);
   if (!why) return;
   LOGE("[car] once more: %s; the last picture came %u ms ago, %u MB free", why, now - ring_came, unit_free_memory());
-  if (ring_count.pictures - shot.given > SOME && now - shot.decoded_at > SILENT_MS) video_sorted = 1;      /* perhaps it is that */
+  if (!video_pictures && ring_count.pictures - shot.given > SOME && now - shot.decoded_at > SILENT_MS) video_sorted = 1;      /* only if decoder has never produced a frame yet */
   if (way->under) way->stop();                         /* what still waits for the decoder is of the old stream */
   turn_give_back(); shot.state = QUIET; shot.changed = now; carplay_w = 0; carplay_live = LIVE_ASKED;
   ring_need_key = 1; ring_lost = 0;                    /* an adapter's next stream may begin before it is asked for */
@@ -502,7 +507,7 @@ static DWORD worker(void *unused)
 void carplay_start(void)
 {
   lock_init(&placing); pieces_init();
-  looks_remembered(); marks_map(); pinch_remembered();
+  looks_remembered(); marks_map(); pinch_remembered(); size_remembered();
   if (marks_size_may()) size_wish = 1;
   page_remembered(); adapter_remembered();
   thread_start("carplay", worker, 0, 128 * 1024, 249);

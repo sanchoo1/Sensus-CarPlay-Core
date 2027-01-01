@@ -27,7 +27,7 @@ enum {
   X(void, Enable, (unsigned)) X(void, Disable, (unsigned)) X(void, BindBuffer, (unsigned, unsigned)) \
   X(void, GetVertexAttribiv, (unsigned, unsigned, int *)) X(void, EnableVertexAttribArray, (unsigned)) X(void, DisableVertexAttribArray, (unsigned)) \
   X(void, VertexAttribPointer, (unsigned, int, unsigned, unsigned char, int, const void *)) X(void, DrawArrays, (unsigned, int, int)) \
-  X(unsigned, GetError, (void))
+  X(void, Clear, (unsigned)) X(unsigned, GetError, (void))
 #define GL_MORE(X)                                     /* for shared pictures: without these there are none */ \
   X(void, GenFramebuffers, (int, unsigned *)) X(void, BindFramebuffer, (unsigned, unsigned)) X(void, DeleteFramebuffers, (int, const unsigned *)) \
   X(void, FramebufferTexture2D, (unsigned, unsigned, unsigned, unsigned, int)) X(unsigned, CheckFramebufferStatus, (unsigned)) \
@@ -54,6 +54,13 @@ static lock drawing;
 static int begun, closed;
 static void (*gl_finish)(void);
 volatile unsigned screen_drawn;
+
+/* Direct EGL draw+swap path: bypasses Qt 5.1 WinCE event loop starvation during ~100 Hz WM_TOUCH drags. */
+enum { EGL_DRAW_SURF = 0x3059 };
+static void *(*egl_cur_dpy)(void), *(*egl_cur_surf)(int), *(*egl_cur_ctx)(void);
+static unsigned (*egl_make_cur)(void *, void *, void *, void *), (*egl_swap)(void *, void *);
+static void *saved_dpy, *saved_surf, *saved_ctx;
+static int saved_vw, saved_vh;
 
 /* ---- where the time goes, and the faster way ----
  * The graphics may still be reading the last picture when the next one is written over it, and then one waits for the other. With a few
@@ -131,6 +138,15 @@ int screen_start(void)
   GL(X)
 #undef X
   gl_finish = dll_function(dll, "glFinish");
+  HANDLE egl_dll = LoadLibraryW(L"libEGL.dll");
+  if (egl_dll) {
+    egl_cur_dpy = dll_function(egl_dll, "eglGetCurrentDisplay");
+    egl_cur_surf = dll_function(egl_dll, "eglGetCurrentSurface");
+    egl_cur_ctx = dll_function(egl_dll, "eglGetCurrentContext");
+    egl_make_cur = dll_function(egl_dll, "eglMakeCurrent");
+    egl_swap = dll_function(egl_dll, "eglSwapBuffers");
+  }
+  LOG("[screen] direct egl: %s", (egl_cur_dpy && egl_cur_surf && egl_cur_ctx && egl_make_cur && egl_swap) ? "ready" : "unavailable");
   may_share = try_may(TRY_SHARED); may_direct = try_may(TRY_DIRECT);
 #define X(ret, name, args) if (!(gl##name = GetProcAddressW(dll, L"gl" L## #name))) { LOG("[screen] no gl%s: no shared memory", #name); may_share = SHARE_NO; }
   GL_MORE(X)
@@ -142,7 +158,7 @@ int screen_start(void)
   return 1;
 }
 
-static void screen_place(int x, int y, int w, int h, int rows) { pw = 0; px = x; py = y; ph = h; prows = rows; pw = w; }
+static void screen_place(int x, int y, int w, int h, int rows) { pw = 0; px = x; py = y; ph = h; prows = rows; if (w <= 0 || h <= 0) saved_surf = 0; pw = w; }
 void screen_hole(int x, int y, int r) { hr = 0; hx = x; hy = y; hr = r; }
 
 static const char vertex_text[] =
@@ -457,7 +473,7 @@ static void change_over(int rect_ok)                   /* between two pictures, 
   }
 }
 
-static void draw(void)
+static void draw(int direct_bg)
 {
   static const unsigned switches[] = { BLEND, DEPTH, SCISSOR, CULL, STENCIL };
   static u32 told, slow;
@@ -472,12 +488,21 @@ static void draw(void)
   if (luma) hold = 0;
   else if (hold && last_w) { cw = last_w; ch = last_h; which = last_which; }      /* just changed over: the last picture until the next one comes */
   else return;
+  if (direct_bg && !fresh) return;                     /* direct drag path: only swap when a genuinely new frame arrived */
   last_w = cw; last_h = ch; last_which = which;
   const int way_now = which >= SHARES ? DIRECT : which >= 0 ? SHARED : way == SHARED ? old_way : way;
   u32 t = GetTickCount(), given = t, waited = 0;
   if (fresh) { drawn_way = way_now; took[way_now].wait += video_waited(); swap_due = 0; }
 
   glGetIntegerv(VIEWPORT, view);
+  if (!direct_bg) {
+    if (view[2] > 0 && view[3] > 0) { saved_vw = view[2]; saved_vh = view[3]; }
+    if (egl_cur_dpy && egl_cur_surf && egl_cur_ctx) {
+      saved_dpy = egl_cur_dpy();
+      saved_surf = egl_cur_surf(EGL_DRAW_SURF);
+      saved_ctx = egl_cur_ctx();
+    }
+  }
   glGetIntegerv(PROGRAM, &prog);
   glGetIntegerv(ARRAY_BINDING, &buffer);
   glGetIntegerv(ACTIVE, &unit);
@@ -492,6 +517,13 @@ static void draw(void)
   int first = !state;
   if (first) state = set_up();
   if (state > 0) {
+    int vw = direct_bg && saved_vw > 0 ? saved_vw : view[2];
+    int vh = direct_bg && saved_vh > 0 ? saved_vh : view[3];
+    if (direct_bg && vw > 0 && vh > 0) {
+      /* PowerVR TBDR hardware tile discard/clear (0.0 ms, zero float args; Qt sets clearColor=transparent). */
+      glViewport(0, 0, vw, vh);
+      glClear(0x00004000u /* GL_COLOR_BUFFER_BIT */);
+    }
     int holed = hr > 0;
     const drawer *d = which >= 0 ? &sharer[holed] : &program[holed];
     glUseProgram(d->id);
@@ -519,18 +551,20 @@ static void draw(void)
     const float part[2] = { 1.0f, rows > 0 && rows < ch ? (float)rows / (float)ch : 1.0f };
     glUniform2fv(d->part, 1, part);
     if (holed) {
-      const float hole[3] = { (float)hx, (float)(view[3] - hy), (float)hr };
+      const float hole[3] = { (float)hx, (float)(vh - hy), (float)hr };
       glUniform3fv(d->hole, 1, hole);
     }
-    glViewport(px, view[3] - py - h, w, h);            /* OpenGL counts from the bottom */
+    glViewport(px, vh - py - h, w, h);                 /* OpenGL counts from the bottom */
     whole_viewport();
     if (fresh && way_now == WAITED && gl_finish) { waited = GetTickCount(); gl_finish(); waited = GetTickCount() - waited; took[way_now].finish += waited; }
     if (fresh) { screen_drawn++; video_drawn(); }
-    if (first) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d, OpenGL error %u", px, py, w, h, view[2], view[3], glGetError());
+    if (first) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d, OpenGL error %u", px, py, w, h, vw, vh, glGetError());
     int exact = w == cw && h == (rows > 0 && rows < ch ? rows : ch);      /* dot for dot */
-    if (which >= 0 && !exact && !want_own) { LOG("[shared] the picture is shown %dx%d instead of %dx%d: the other way", w, h, cw, ch); want_own = 1; }
-    if (want_share || want_own) change_over(exact);
-    else if (fresh && way_now == SHARED && stage == SETTLED) direct_try();
+    if (!direct_bg) {
+      if (which >= 0 && !exact && !want_own) { LOG("[shared] the picture is shown %dx%d instead of %dx%d: the other way", w, h, cw, ch); want_own = 1; }
+      if (want_share || want_own) change_over(exact);
+      else if (fresh && way_now == SHARED && stage == SETTLED) direct_try();
+    }
   }
 
   if (!attrib) glDisableVertexAttribArray(0);
@@ -560,8 +594,37 @@ void screen_draw(void)
 {
   if (!begun) return;
   lock_in(&drawing);
-  if (!closed) draw();
+  if (!closed) draw(0);
   lock_out(&drawing);
+}
+int screen_draw_direct(void)
+{
+  if (!begun || !egl_cur_ctx || !egl_cur_surf || !egl_make_cur || !egl_swap) return 0;
+  lock_in(&drawing);
+  if (closed || state <= 0 || pw <= 0 || ph <= 0 || !saved_dpy || !saved_surf || !saved_ctx) {
+    lock_out(&drawing);
+    return 0;
+  }
+  void *prev_ctx = egl_cur_ctx();
+  void *prev_draw = prev_ctx ? egl_cur_surf(EGL_DRAW_SURF) : 0;
+  int made = 0;
+  if (prev_ctx != saved_ctx || prev_draw != saved_surf) {
+    if (!egl_make_cur(saved_dpy, saved_surf, saved_surf, saved_ctx)) {
+      lock_out(&drawing);
+      return 0;
+    }
+    made = 1;
+  }
+  unsigned before = screen_drawn;
+  draw(1);
+  int drew = screen_drawn != before;
+  if (drew) {
+    egl_swap(saved_dpy, saved_surf);
+    screen_swapped();
+  }
+  if (made) egl_make_cur(saved_dpy, prev_ctx ? prev_draw : 0, prev_ctx ? prev_draw : 0, prev_ctx);
+  lock_out(&drawing);
+  return drew;
 }
 void screen_end(void)                                  /* the app ends: the shared memory goes back to the unit, once nobody uses it */
 {
@@ -584,12 +647,10 @@ void screen_end(void)                                  /* the app ends: the shar
 int carplay_place(int place, int x, int y, int w, int h)
 {
   int cw = carplay_w, ch = carplay_h;                  /* the other thread takes carplay_w away first */
+  (void)x; (void)y;
   carplay_on(place);
   if (carplay_plane) return place == PLACE_FULL && carplay_live == LIVE_YES && cw;      /* the unit draws it, where carplay.c says; nothing here */
-  if (place == PLACE_NONE || carplay_live != LIVE_YES || !cw || w <= 0 || h <= 0) { screen_place(0, 0, 0, 0, 0); return 0; }
-  if (place == PLACE_FULL) { screen_place(carplay_x, carplay_y, cw, ch, 0); return 1; }
-  int rows = (int)((u32)(h * cw) / (u32)w);
-  if (rows > ch) { rows = ch; h = (int)((u32)(w * ch) / (u32)cw); }
-  screen_place(x, y, w, h, rows);
+  if (place != PLACE_FULL || carplay_live != LIVE_YES || !cw || w <= 0 || h <= 0) { screen_place(0, 0, 0, 0, 0); return 0; }
+  screen_place(carplay_x, carplay_y, cw, ch, 0);
   return 1;
 }
