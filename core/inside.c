@@ -152,7 +152,7 @@ HERE static void two_fingers(inside *p, const u32 *r)
 }
 
 typedef struct { u32 finger, time, down, x, y; } touch;
-enum { T_PASSED = 0x100, T_FIRST = 0x108, T_END = 0x10C, KEPT_BYTES = 64 * sizeof(touch), LOOKED_AT = 4, OLD_MS = 150 };
+enum { T_PASSED = 0x100, T_FIRST = 0x108, T_END = 0x10C, KEPT_BYTES = 64 * sizeof(touch), LOOKED_AT = 12, OLD_MS = 150 };
 /* DiPO.exe's own things can go at any moment, as when the iPhone is unplugged during a touch: they are only read through the system, which says no where a plain read would end DiPO.exe */
 HERE static int look_at(inside *p, u32 at, void *to, u32 n)
 {
@@ -168,12 +168,19 @@ HERE static int second_now(inside *p, touch *is)
   u32 input = 0, thread = 0, list[WORDS];
   touch t[LOOKED_AT];
   if (!look_at(p, p->input, &input, 4) || !input || !look_at(p, input + 8, &thread, 4) || !thread || !look_at(p, thread + FROM, list, sizeof list)) return 0;
-  u32 n = list[END] - list[FIRST], many = n < sizeof t ? n < sizeof(touch) ? 0 : n < 2 * sizeof(touch) ? 1 : n < 3 * sizeof(touch) ? 2 : 3 : LOOKED_AT;
-  if (!list[FIRST] || !many || n > KEPT_BYTES || !look_at(p, list[END] - many * sizeof(touch), t, many * sizeof(touch))) return 0;
+  u32 n = list[END] - list[FIRST], many = 0, bytes = 0;
+  if (!list[FIRST] || n > KEPT_BYTES) return 0;
+  while (many < LOOKED_AT && bytes + sizeof(touch) <= n) { many++; bytes += sizeof(touch); }      /* no division in inside.c */
+  if (!many || !look_at(p, list[END] - bytes, t, bytes)) return 0;
   while (many--) {
     is->finger = t[many].finger; is->time = t[many].time; is->down = t[many].down & 0xFF; is->x = t[many].x; is->y = t[many].y;
-    if (is->finger == list[0] || (p->second && is->finger != p->second)) continue;      /* a third one is not for the iPhone */
-    return is->down && (u16)(FN(u32 (*)(void), p->does[DO_TICKS])() - is->time) < OLD_MS;      /* while the first one is there, both are kept with every step of the clock: an old one is not there any more */
+    if (is->finger == list[0]) continue;
+    if (p->second) {
+      if (is->finger != p->second) continue;            /* a third one is not for the iPhone */
+      return is->down && (u16)(FN(u32 (*)(void), p->does[DO_TICKS])() - is->time) < OLD_MS;
+    }
+    if (!is->down) continue;                            /* skip down=0 edge/ghost channels (e.g. 100 Hz IR bezel) */
+    return (u16)(FN(u32 (*)(void), p->does[DO_TICKS])() - is->time) < OLD_MS;
   }
   return 0;
 }

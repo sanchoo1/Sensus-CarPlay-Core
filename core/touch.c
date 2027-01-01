@@ -80,7 +80,7 @@ static DWORD fingers(void *unused)
   touch_stack(4);
   for (;; Sleep(carplay_live == LIVE_YES ? 8 : 200)) {
     u32 k[4] = { 0 }, thread, now = GetTickCount();
-    int n = 0, i, from = -1;
+    int n = 0, i, from = -1, last_down = -1;
     if (carplay_where != mode) { mode = carplay_where; fingered.settled = 0; done = presses; waits = 0; before = now | 1; }      /* what was touched in the other place is not for this one */
     if (carplay_live == LIVE_YES && !tried++) name_finger = finger_call();
     if (carplay_live != LIVE_YES || !name_finger) { fingered.settled = 0; waits = 0; done = presses; continue; }
@@ -95,33 +95,48 @@ static DWORD fingers(void *unused)
       done = presses; waits = 0; continue;
     }
     if (second) {                                      /* the first one has let go. The other one was there with it: what it still does is no touch of its own */
-      if (n && t[n - 1].finger == second && t[n - 1].down && now - whole(t[n - 1].time) < 300) { before = whole(t[n - 1].time); done = presses; waits = 0; continue; }
+      int sec_i = -1;
+      for (i = n - 1; i >= 0; i--) if (t[i].finger == second) { sec_i = i; break; }
+      if (sec_i >= 0 && t[sec_i].down && now - whole(t[sec_i].time) < 300) { before = whole(t[sec_i].time); done = presses; waits = 0; continue; }
       second = 0; before = now | 1;
     }
-    for (i = n - 1; i >= 0 && t[i].finger == t[n - 1].finger && (!before || (int)(whole(t[i].time) - before) > 0); i--) {
-      if (t[i].down) from = i; else if (from >= 0) break;      /* the touch before, of the same number */
+    /* Scan backward past any trailing/interleaved down==0 entries (e.g. 100 Hz IR-bezel edge channel) to find the newest real down finger. */
+    for (i = n - 1; i >= 0 && (!before || (int)(whole(t[i].time) - before) > 0); i--) {
+      if (t[i].down) { last_down = i; break; }
+    }
+    if (last_down >= 0) {
+      u32 fid = t[last_down].finger;
+      from = last_down;
+      for (i = last_down - 1; i >= 0 && (!before || (int)(whole(t[i].time) - before) > 0); i--) {
+        if (t[i].finger != fid) continue;              /* skip interleaved entries from other/ghost fingers */
+        if (t[i].down) from = i;
+        else break;                                    /* the up before this touch of the same finger */
+      }
     }
     if (from >= 0 && (int)(now - whole(t[from].time)) > OLD_TOUCH_MS) from = -1;      /* an old one, that was not for the picture */
     int swipe = 0;
     if (from >= 0 && !pressed && now - named_at > 100) {       /* until then DiPO.exe may still have what was just passed on */
       const touch *f = &t[from];
-      for (i = from + 1; i < n; i++) if (t[i].down && apart(t[i].x, f->x) + apart(t[i].y, f->y) > 24) swipe = 1;
+      u32 fid = f->finger;
+      for (i = from + 1; i < n; i++) if (t[i].finger == fid && t[i].down && apart(t[i].x, f->x) + apart(t[i].y, f->y) > 24) swipe = 1;
       /* What is outside the picture is kept as "up, in its corner", so a finger with that right in front of its touch came in from there. Only KEPT_MOST points are kept, of all fingers: once
        * that one is gone it is remembered, for as long as the oldest one left is of the touch that was seen then. Found by dkholode (Mjolnir 0.1.32) */
       u32 begins = whole(f->time);
-      for (i = from - 1; i >= 0; i--) if (t[i].finger == f->finger) { if (!t[i].down) break; begins = whole(t[i].time); }
-      if (i >= 0) outside = t[i].x == (u32)carplay_x && t[i].y == (u32)carplay_y && begins - whole(t[i].time) < FROM_OUTSIDE_MS ? f->finger : 0;
-      else if (n < KEPT_MOST || f->finger != outside || outside_at - begins > OLD_TOUCH_MS) outside = 0;      /* nothing is missing in front of it, or it is another touch */
-      if (outside) { outside_at = whole(t[n - 1].time); swipe = 0; }
+      for (i = from - 1; i >= 0; i--) if (t[i].finger == fid) { if (!t[i].down) break; begins = whole(t[i].time); }
+      if (i >= 0) outside = t[i].x == (u32)carplay_x && t[i].y == (u32)carplay_y && begins - whole(t[i].time) < FROM_OUTSIDE_MS ? fid : 0;
+      else if (n < KEPT_MOST || fid != outside || outside_at - begins > OLD_TOUCH_MS) outside = 0;      /* nothing is missing in front of it, or it is another touch */
+      if (outside) { outside_at = whole(t[last_down].time); swipe = 0; }
     }
     if (from < 0 || (!pressed && !swipe)) {
       if (pressed && ++waits > 50) {
         LOGD("[touch] a press that DiPO.exe does not have; %d kept, the last one %u ms ago, clock %u", n, n ? now - whole(t[n - 1].time) : 0, now);
+        for (int d = n > 6 ? n - 6 : 0; d < n; d++)
+          LOGD("[touch]   t[%d]: f=%u dt=%d down=%u", d, t[d].finger, (int)(now - whole(t[d].time)), t[d].down);
         done = presses; waits = 0;
       }
       continue;
     }
-    before = whole(t[n - 1].time); named_at = now; done = presses; waits = 0; outside = 0;
+    before = whole(t[last_down].time); named_at = now; done = presses; waits = 0; outside = 0;
     if (!named++) log_sync();
     if (carplay_plane) trace(PATH_FINGER);
     /* shortcut: of a touch during which the 16 bits begin anew, what came after that and before this call is left out; matters once in thousands */
